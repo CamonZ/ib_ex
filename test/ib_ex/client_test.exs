@@ -53,8 +53,32 @@ defmodule IbEx.ClientTest do
     end
   end
 
+  defmodule MockFailingSendConnection do
+    use GenServer
+
+    def start_link(opts) do
+      error = Keyword.get(opts, :send_error, :not_connected)
+      GenServer.start_link(__MODULE__, %{error: error})
+    end
+
+    @impl true
+    def init(state) do
+      {:ok, state}
+    end
+
+    @impl true
+    def handle_call({:send_message, _msg}, _from, state) do
+      {:reply, {:error, state.error}, state}
+    end
+  end
+
   alias IbEx.Client
   alias IbEx.Client.Subscriptions
+
+  defp ready_state(connection_handler \\ MockSuccessConnection) do
+    {:ok, state} = Client.init(connection_handler: connection_handler)
+    %{state | status: :connected, api_ready: true}
+  end
 
   describe "init/1" do
     test "opens the connection to IBKR's TWS or Gateway and creates the message subscriptions table" do
@@ -267,7 +291,7 @@ defmodule IbEx.ClientTest do
 
   describe "subscribe/3" do
     test "returns {:ok, subscription_ref} and registers a stream entry in ETS" do
-      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      state = ready_state()
       table_ref = state.subscriptions_table_ref
 
       proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
@@ -289,7 +313,7 @@ defmodule IbEx.ClientTest do
     end
 
     test "returns {:error, :unknown_conversation} for non-stream conversation types" do
-      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      state = ready_state()
 
       # MatchingSymbolsRequest is :request_response, not :stream
       proto_msg = %IbEx.Client.Proto.Protobuf.MatchingSymbolsRequest{pattern: "AAPL"}
@@ -297,11 +321,75 @@ defmodule IbEx.ClientTest do
       assert {:reply, {:error, :unknown_conversation}, ^state} =
                Client.handle_call({:subscribe, self(), proto_msg, []}, {self(), make_ref()}, state)
     end
+
+    test "returns {:error, :not_connected} when client is disconnected and does not register in ETS" do
+      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      table_ref = state.subscriptions_table_ref
+
+      proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
+        contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"}
+      }
+
+      assert {:reply, {:error, :not_connected}, ^state} =
+               Client.handle_call({:subscribe, self(), proto_msg, []}, {self(), make_ref()}, state)
+
+      assert {:error, :missing_subscription} = Subscriptions.lookup(table_ref, {:request_id, 1})
+    end
+
+    test "returns {:error, :not_ready} when client is connecting" do
+      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      state = %{state | status: :connecting, api_ready: false}
+
+      proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
+        contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"}
+      }
+
+      assert {:reply, {:error, :not_ready}, ^state} =
+               Client.handle_call({:subscribe, self(), proto_msg, []}, {self(), make_ref()}, state)
+    end
+
+    test "returns {:error, :not_ready} when connected but StartApi has not completed" do
+      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      state = %{state | status: :connected, api_ready: false}
+
+      proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
+        contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"}
+      }
+
+      assert {:reply, {:error, :not_ready}, ^state} =
+               Client.handle_call({:subscribe, self(), proto_msg, []}, {self(), make_ref()}, state)
+
+      # Once NextValidId arrives, StartApi is complete and subscribe succeeds
+      next_valid_id = %IbEx.Client.Proto.Protobuf.NextValidId{order_id: 1}
+      wire_msg = <<209::big-integer-size(32), Protobuf.encode(next_valid_id)::binary>>
+      assert {:noreply, ready_state} = Client.handle_cast({:process_message, wire_msg}, state)
+      assert ready_state.api_ready == true
+
+      assert {:reply, {:ok, ref}, ^ready_state} =
+               Client.handle_call({:subscribe, self(), proto_msg, []}, {self(), make_ref()}, ready_state)
+
+      assert is_reference(ref)
+    end
+
+    test "returns {:error, reason} and cleans up ETS when send_to_tws fails" do
+      state = ready_state(MockFailingSendConnection)
+      table_ref = state.subscriptions_table_ref
+
+      proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
+        contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"}
+      }
+
+      assert {:reply, {:error, :not_connected}, ^state} =
+               Client.handle_call({:subscribe, self(), proto_msg, []}, {self(), make_ref()}, state)
+
+      # ETS entry should have been cleaned up on send failure
+      assert {:error, :missing_subscription} = Subscriptions.lookup(table_ref, {:request_id, 1})
+    end
   end
 
   describe "stream message delivery" do
     test "delivers TickPrice messages as {:ib_ex, ref, msg} via send/2" do
-      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      state = ready_state()
 
       proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
         contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"}
@@ -321,7 +409,7 @@ defmodule IbEx.ClientTest do
     end
 
     test "delivers multiple messages continuously without consuming the subscription" do
-      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      state = ready_state()
       table_ref = state.subscriptions_table_ref
 
       proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
@@ -350,7 +438,7 @@ defmodule IbEx.ClientTest do
     end
 
     test "delivers error messages to stream subscribers" do
-      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      state = ready_state()
 
       proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
         contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"}
@@ -378,7 +466,7 @@ defmodule IbEx.ClientTest do
 
   describe "unsubscribe/2" do
     test "sends CancelMarketData to TWS, demonitors, and cleans up ETS" do
-      {:ok, state} = Client.init(connection_handler: MockRecordingConnection)
+      state = ready_state(MockRecordingConnection)
       table_ref = state.subscriptions_table_ref
 
       proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
@@ -417,7 +505,7 @@ defmodule IbEx.ClientTest do
     end
 
     test "preserves SMART depth flag when cancelling market depth" do
-      {:ok, state} = Client.init(connection_handler: MockRecordingConnection)
+      state = ready_state(MockRecordingConnection)
 
       proto_msg = %IbEx.Client.Proto.Protobuf.MarketDepthRequest{
         contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"},
@@ -443,7 +531,7 @@ defmodule IbEx.ClientTest do
     end
 
     test "returns {:error, :not_found} for unknown subscription ref" do
-      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      state = ready_state()
 
       unknown_ref = make_ref()
 
@@ -452,7 +540,7 @@ defmodule IbEx.ClientTest do
     end
 
     test "stops message delivery after unsubscribe" do
-      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      state = ready_state()
 
       proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
         contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"}
@@ -476,7 +564,7 @@ defmodule IbEx.ClientTest do
 
   describe "subscriber death cleanup" do
     test "handle_info(:DOWN) sends cancel to TWS and cleans up ETS when subscriber dies" do
-      {:ok, state} = Client.init(connection_handler: MockRecordingConnection)
+      state = ready_state(MockRecordingConnection)
       table_ref = state.subscriptions_table_ref
 
       # Spawn a subscriber process that we can kill
@@ -645,9 +733,8 @@ defmodule IbEx.ClientTest do
 
   describe "subscribe/3 with order_id correlation" do
     test "uses next_valid_id from state for order_id correlated streams" do
-      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
+      state = %{ready_state() | next_valid_id: 100}
       table_ref = state.subscriptions_table_ref
-      state = %{state | next_valid_id: 100}
 
       proto_msg = %IbEx.Client.Proto.Protobuf.PlaceOrderRequest{
         contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"},
@@ -670,8 +757,7 @@ defmodule IbEx.ClientTest do
     end
 
     test "does not change next_valid_id for req_id correlated streams" do
-      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
-      state = %{state | next_valid_id: 100}
+      state = %{ready_state() | next_valid_id: 100}
 
       proto_msg = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
         contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"}
@@ -685,8 +771,7 @@ defmodule IbEx.ClientTest do
     end
 
     test "order messages are delivered using the TWS-assigned order_id" do
-      {:ok, state} = Client.init(connection_handler: MockSuccessConnection)
-      state = %{state | next_valid_id: 200}
+      state = %{ready_state() | next_valid_id: 200}
 
       proto_msg = %IbEx.Client.Proto.Protobuf.PlaceOrderRequest{
         contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"},
@@ -735,9 +820,10 @@ defmodule IbEx.ClientTest do
 
   describe "handle_cast(:connection_closed)" do
     @tag capture_log: true
-    test "sets status to :disconnected and clears server_version and connection_timestamp" do
+    test "sets status to :disconnected, clears api_ready, server_version, and connection_timestamp" do
       state = %IbEx.Client{
         status: :connected,
+        api_ready: true,
         server_version: 213,
         connection_timestamp: ~N[2024-06-05 17:25:52],
         managed_accounts: "DU123456",
@@ -747,6 +833,7 @@ defmodule IbEx.ClientTest do
       assert {:noreply, new_state} = Client.handle_cast(:connection_closed, state)
 
       assert new_state.status == :disconnected
+      assert new_state.api_ready == false
       assert new_state.server_version == nil
       assert new_state.connection_timestamp == nil
 
@@ -759,6 +846,7 @@ defmodule IbEx.ClientTest do
     test "a subsequent :connection_opened triggers the handshake again" do
       state = %IbEx.Client{
         status: :connected,
+        api_ready: true,
         server_version: 213,
         connection_timestamp: ~N[2024-06-05 17:25:52]
       }
@@ -766,10 +854,155 @@ defmodule IbEx.ClientTest do
       # Simulate connection drop
       {:noreply, disconnected_state} = Client.handle_cast(:connection_closed, state)
       assert disconnected_state.status == :disconnected
+      assert disconnected_state.api_ready == false
 
       # Simulate reconnection signal
       assert {:noreply, ^disconnected_state, {:continue, :init_connection}} =
                Client.handle_cast(:connection_opened, disconnected_state)
+    end
+  end
+
+  describe "ready?/1" do
+    test "returns true only when connected and api_ready" do
+      {:ok, disconnected} = Client.init(connection_handler: MockSuccessConnection)
+      assert {:reply, false, ^disconnected} = Client.handle_call(:ready?, {self(), make_ref()}, disconnected)
+
+      connecting = %{disconnected | status: :connecting, api_ready: false}
+      assert {:reply, false, ^connecting} = Client.handle_call(:ready?, {self(), make_ref()}, connecting)
+
+      pre_start_api = %{disconnected | status: :connected, api_ready: false}
+      assert {:reply, false, ^pre_start_api} = Client.handle_call(:ready?, {self(), make_ref()}, pre_start_api)
+
+      ready = %{disconnected | status: :connected, api_ready: true}
+      assert {:reply, true, ^ready} = Client.handle_call(:ready?, {self(), make_ref()}, ready)
+    end
+  end
+
+  describe "subscribe_system/1 and id == -1 system error routing" do
+    test "routes id == -1 connectivity notifications (1100/1101/1102) and farm codes to system subscribers" do
+      state = ready_state()
+
+      assert {:reply, {:ok, sys_ref}, ^state} =
+               Client.handle_call({:subscribe_system, self()}, {self(), make_ref()}, state)
+
+      for {code, msg_text} <- [
+            {1100, "Connectivity between IBKR and Trader Workstation has been lost."},
+            {1101, "Connectivity between IBKR and Trader Workstation has been restored- data lost."},
+            {1102, "Connectivity between IBKR and Trader Workstation has been restored- data maintained."},
+            {2104, "Market data farm connection is OK:usfarm"}
+          ] do
+        error_proto = %IbEx.Client.Proto.Protobuf.ErrorMessage{
+          id: -1,
+          error_code: code,
+          error_msg: msg_text
+        }
+
+        wire_msg = <<204::big-integer-size(32), Protobuf.encode(error_proto)::binary>>
+        assert {:noreply, ^state} = Client.handle_cast({:process_message, wire_msg}, state)
+
+        assert_receive {:ib_ex, ^sys_ref, %IbEx.Client.Types.Info{id: -1, code: ^code, message: ^msg_text}}
+      end
+    end
+
+    test "routes id == -1 messages to multiple system subscribers without sending to req_id streams" do
+      state = ready_state()
+
+      # Regular req_id stream subscriber
+      mkt_req = %IbEx.Client.Proto.Protobuf.MarketDataRequest{
+        contract: %IbEx.Client.Proto.Protobuf.Contract{symbol: "AAPL"}
+      }
+
+      {:reply, {:ok, mkt_ref}, ^state} =
+        Client.handle_call({:subscribe, self(), mkt_req, []}, {self(), make_ref()}, state)
+
+      # Two system subscribers
+      {:reply, {:ok, sys_ref_1}, ^state} =
+        Client.handle_call({:subscribe_system, self()}, {self(), make_ref()}, state)
+
+      parent = self()
+
+      other_listener =
+        spawn(fn ->
+          receive do
+            {:ib_ex, ref, msg} -> send(parent, {:other_received, ref, msg})
+          end
+        end)
+
+      {:reply, {:ok, sys_ref_2}, ^state} =
+        Client.handle_call({:subscribe_system, other_listener}, {self(), make_ref()}, state)
+
+      error_proto = %IbEx.Client.Proto.Protobuf.ErrorMessage{
+        id: -1,
+        error_code: 1101,
+        error_msg: "Connectivity restored - data lost"
+      }
+
+      wire_msg = <<204::big-integer-size(32), Protobuf.encode(error_proto)::binary>>
+      assert {:noreply, ^state} = Client.handle_cast({:process_message, wire_msg}, state)
+
+      assert_receive {:ib_ex, ^sys_ref_1,
+                      %IbEx.Client.Types.Info{id: -1, code: 1101, message: "Connectivity restored - data lost"}}
+
+      assert_receive {:other_received, ^sys_ref_2,
+                      %IbEx.Client.Types.Info{id: -1, code: 1101, message: "Connectivity restored - data lost"}}
+
+      refute_receive {:ib_ex, ^mkt_ref, _}
+    end
+
+    test "routes ErrorMessage with id == 0 (no positive req_id) to system subscribers" do
+      state = ready_state()
+
+      {:reply, {:ok, sys_ref}, ^state} =
+        Client.handle_call({:subscribe_system, self()}, {self(), make_ref()}, state)
+
+      error_proto = %IbEx.Client.Proto.Protobuf.ErrorMessage{
+        id: 0,
+        error_code: 1100,
+        error_msg: "System error"
+      }
+
+      wire_msg = <<204::big-integer-size(32), Protobuf.encode(error_proto)::binary>>
+      assert {:noreply, ^state} = Client.handle_cast({:process_message, wire_msg}, state)
+
+      assert_receive {:ib_ex, ^sys_ref, %IbEx.Client.Types.Error{id: 0, code: 1100, message: "System error"}}
+    end
+
+    test "subscribe_system/1 works before connection is ready and unsubscribe/2 cleans up without sending to TWS" do
+      {:ok, state} = Client.init(connection_handler: MockRecordingConnection)
+      table_ref = state.subscriptions_table_ref
+
+      assert {:reply, {:ok, sys_ref}, ^state} =
+               Client.handle_call({:subscribe_system, self()}, {self(), make_ref()}, state)
+
+      assert {:ok, %{type: :stream, request_module: :system}} =
+               Subscriptions.lookup(table_ref, {:system, sys_ref})
+
+      assert {:reply, :ok, ^state} =
+               Client.handle_call({:unsubscribe, sys_ref}, {self(), make_ref()}, state)
+
+      assert {:error, :missing_subscription} = Subscriptions.lookup(table_ref, {:system, sys_ref})
+      refute_receive {:tws_sent, _}
+    end
+
+    test "handle_info(:DOWN) cleans up system subscription when listener dies" do
+      state = ready_state()
+      table_ref = state.subscriptions_table_ref
+
+      listener = spawn(fn -> Process.sleep(:infinity) end)
+      test_monitor = Process.monitor(listener)
+
+      {:reply, {:ok, sys_ref}, ^state} =
+        Client.handle_call({:subscribe_system, listener}, {self(), make_ref()}, state)
+
+      {:ok, %{monitor_ref: monitor_ref}} = Subscriptions.lookup(table_ref, {:system, sys_ref})
+
+      Process.exit(listener, :kill)
+      assert_receive {:DOWN, ^test_monitor, :process, ^listener, :killed}
+
+      assert {:noreply, ^state} =
+               Client.handle_info({:DOWN, monitor_ref, :process, listener, :killed}, state)
+
+      assert {:error, :missing_subscription} = Subscriptions.lookup(table_ref, {:system, sys_ref})
     end
   end
 end

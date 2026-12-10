@@ -83,6 +83,7 @@ defmodule IbEx.Client.OrdersTest do
 
   defp start_client do
     {:ok, pid} = Client.start_link(connection_handler: MockConnection)
+    :sys.replace_state(pid, fn state -> %{state | status: :connected, api_ready: true} end)
     pid
   end
 
@@ -414,6 +415,7 @@ defmodule IbEx.Client.OrdersTest do
     test "sends IdsRequest to TWS after placing an order" do
       RecordingConnection.set_test_pid(self())
       {:ok, client} = Client.start_link(connection_handler: RecordingConnection)
+      :sys.replace_state(client, fn state -> %{state | status: :connected} end)
       inject_next_valid_id(client, 42)
 
       proto_contract = %Proto.Contract{symbol: "AAPL", sec_type: "STK", currency: "USD"}
@@ -434,6 +436,7 @@ defmodule IbEx.Client.OrdersTest do
     test "sends the PlaceOrderRequest with order_id from next_valid_id" do
       RecordingConnection.set_test_pid(self())
       {:ok, client} = Client.start_link(connection_handler: RecordingConnection)
+      :sys.replace_state(client, fn state -> %{state | status: :connected} end)
       inject_next_valid_id(client, 42)
 
       proto_contract = %Proto.Contract{symbol: "AAPL", sec_type: "STK", currency: "USD"}

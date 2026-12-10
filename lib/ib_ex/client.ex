@@ -29,6 +29,7 @@ defmodule IbEx.Client do
             optional_capabilities: "",
             client_id: 0,
             status: :disconnected,
+            api_ready: false,
             server_version: nil,
             connection_timestamp: nil,
             managed_accounts: nil,
@@ -91,6 +92,31 @@ defmodule IbEx.Client do
     GenServer.call(pid, {:subscribe_global, self(), request_module})
   end
 
+  @doc """
+  Registers the caller to receive `{:ib_ex, ref, msg}` messages for
+  system-level IB notifications and errors (messages with `id == -1` or
+  without a positive request ID, such as connectivity codes 1100/1101/1102
+  and data farm status codes 2104/2106/2158).
+
+  Multiple processes may subscribe independently; each receives its own
+  `subscription_ref` and can unsubscribe with `unsubscribe/2`. Subscriptions
+  are automatically cleaned up if the subscriber process exits.
+
+  Returns `{:ok, subscription_ref}`.
+  """
+  @spec subscribe_system(GenServer.server()) :: {:ok, reference()}
+  def subscribe_system(pid) do
+    GenServer.call(pid, {:subscribe_system, self()})
+  end
+
+  @doc """
+  Returns `true` if the client is connected and the StartApi handshake has completed.
+  """
+  @spec ready?(GenServer.server()) :: boolean()
+  def ready?(pid) do
+    GenServer.call(pid, :ready?)
+  end
+
   def command(pid, proto_msg) do
     GenServer.call(pid, {:command, proto_msg})
   end
@@ -143,7 +169,7 @@ defmodule IbEx.Client do
     Connection.send_message(state.connection, to_string(msg))
     Connection.set_packet_mode_on(state.connection)
 
-    {:noreply, %{state | status: :connecting}}
+    {:noreply, %{state | status: :connecting, api_ready: false}}
   rescue
     err ->
       {:stop, {:error_initializing_connection, err}}
@@ -183,12 +209,15 @@ defmodule IbEx.Client do
 
   def handle_cast(:connection_closed, %{auto_reconnect: false} = state) do
     Logger.warning("Connection lost, stopping (auto_reconnect: false)")
-    {:stop, :connection_lost, %{state | status: :disconnected, server_version: nil, connection_timestamp: nil}}
+
+    {:stop, :connection_lost,
+     %{state | status: :disconnected, api_ready: false, server_version: nil, connection_timestamp: nil}}
   end
 
   def handle_cast(:connection_closed, state) do
     Logger.warning("Connection lost, status set to :disconnected")
-    {:noreply, %{state | status: :disconnected, server_version: nil, connection_timestamp: nil}}
+
+    {:noreply, %{state | status: :disconnected, api_ready: false, server_version: nil, connection_timestamp: nil}}
   end
 
   def handle_cast({:process_message, str}, state) do
@@ -210,7 +239,7 @@ defmodule IbEx.Client do
 
       {:ok, %IbEx.Client.Proto.Protobuf.NextValidId{} = msg} ->
         maybe_trace(msg, state)
-        {:noreply, Map.put(state, :next_valid_id, msg.order_id)}
+        {:noreply, Map.merge(state, %{next_valid_id: msg.order_id, api_ready: true})}
 
       {:ok, msg} ->
         maybe_trace(msg, state)
@@ -240,20 +269,30 @@ defmodule IbEx.Client do
   end
 
   def handle_call({:subscribe, subscriber, %message_type{} = proto_msg, _opts}, _from, state) do
-    next_valid_id = order_id_for_correlation(message_type, state)
+    with :ok <- check_ready(state),
+         next_valid_id = order_id_for_correlation(message_type, state),
+         {:ok, req_id, subscription_ref} <-
+           Conversations.register_stream(
+             state.subscriptions_table_ref,
+             message_type,
+             subscriber,
+             next_valid_id,
+             proto_msg
+           ) do
+      proto_msg = set_correlation_id(message_type, proto_msg, req_id)
 
-    case Conversations.register_stream(
-           state.subscriptions_table_ref,
-           message_type,
-           subscriber,
-           next_valid_id,
-           proto_msg
-         ) do
-      {:ok, req_id, subscription_ref} ->
-        proto_msg = set_correlation_id(message_type, proto_msg, req_id)
-        send_to_tws(state, proto_msg)
-        maybe_request_next_valid_id(message_type, state)
-        {:reply, {:ok, subscription_ref}, state}
+      case send_to_tws(state, proto_msg) do
+        :ok ->
+          maybe_request_next_valid_id(message_type, state)
+          {:reply, {:ok, subscription_ref}, state}
+
+        {:error, reason} ->
+          cleanup_failed_stream(state.subscriptions_table_ref, subscription_ref)
+          {:reply, {:error, reason}, state}
+      end
+    else
+      {:error, reason} ->
+        {:reply, {:error, reason}, state}
 
       :error ->
         {:reply, {:error, :unknown_conversation}, state}
@@ -290,6 +329,20 @@ defmodule IbEx.Client do
 
     Subscriptions.register_stream(table_ref, key, subscriber, monitor_ref, subscription_ref, request_module)
     {:reply, {:ok, subscription_ref}, state}
+  end
+
+  def handle_call({:subscribe_system, subscriber}, _from, state) do
+    table_ref = state.subscriptions_table_ref
+    subscription_ref = make_ref()
+    key = {:system, subscription_ref}
+    monitor_ref = Process.monitor(subscriber)
+
+    Subscriptions.register_stream(table_ref, key, subscriber, monitor_ref, subscription_ref, :system)
+    {:reply, {:ok, subscription_ref}, state}
+  end
+
+  def handle_call(:ready?, _from, state) do
+    {:reply, check_ready(state) == :ok, state}
   end
 
   def handle_info({:request_timeout, key}, state) do
@@ -341,10 +394,29 @@ defmodule IbEx.Client do
     end
   end
 
+  defp check_ready(%{status: :connected, api_ready: true}), do: :ok
+  defp check_ready(%{status: :disconnected}), do: {:error, :not_connected}
+  defp check_ready(_state), do: {:error, :not_ready}
+
+  defp cleanup_failed_stream(table_ref, subscription_ref) do
+    case Subscriptions.lookup_by_subscription_ref(table_ref, subscription_ref) do
+      {:ok, key, %{monitor_ref: monitor_ref}} ->
+        Process.demonitor(monitor_ref, [:flush])
+        Subscriptions.remove_subscription(table_ref, key)
+
+      {:error, :missing_subscription} ->
+        :ok
+    end
+  end
+
   defp send_to_tws(state, msg) do
     case Messages.Requests.encode_request(msg) do
-      {:ok, encoded} -> Connection.send_message(state.connection, encoded)
-      _ -> Logger.error("Error encoding request: #{inspect(msg)}")
+      {:ok, encoded} ->
+        Connection.send_message(state.connection, encoded)
+
+      :error ->
+        Logger.error("Error encoding request: #{inspect(msg)}")
+        {:error, :encode_error}
     end
   end
 
@@ -425,7 +497,7 @@ defmodule IbEx.Client do
     end
   end
 
-  defp dispatch_message(%Types.Error{id: id} = error, table_ref) when id > 0 do
+  defp dispatch_message(%Types.Error{id: id} = error, table_ref) when is_integer(id) and id > 0 do
     key = {:request_id, id}
 
     case Subscriptions.lookup(table_ref, key) do
@@ -438,6 +510,14 @@ defmodule IbEx.Client do
       _ ->
         :ok
     end
+  end
+
+  defp dispatch_message(%Types.Error{} = error, table_ref) do
+    dispatch_system_message(error, table_ref)
+  end
+
+  defp dispatch_message(%Types.Info{} = info, table_ref) do
+    dispatch_system_message(info, table_ref)
   end
 
   defp dispatch_message(%module{} = msg, table_ref) do
@@ -454,6 +534,14 @@ defmodule IbEx.Client do
   end
 
   defp dispatch_message(_msg, _table_ref), do: :ok
+
+  defp dispatch_system_message(msg, table_ref) do
+    table_ref
+    |> Subscriptions.system_subscribers()
+    |> Enum.each(fn %{subscriber: subscriber, subscription_ref: ref} ->
+      send(subscriber, {:ib_ex, ref, msg})
+    end)
+  end
 
   defp dispatch_by_req_id(key, msg, module, table_ref) do
     case Subscriptions.lookup(table_ref, key) do

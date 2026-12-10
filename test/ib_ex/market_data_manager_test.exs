@@ -69,6 +69,7 @@ defmodule IbEx.MarketDataManagerTest do
 
   defp start_recording_client do
     {:ok, client} = Client.start_link(connection_handler: RecordingConnection)
+    :sys.replace_state(client, fn state -> %{state | status: :connected, api_ready: true} end)
     :ets.insert(:market_data_manager_test_pids, {client, self()})
     client
   end
