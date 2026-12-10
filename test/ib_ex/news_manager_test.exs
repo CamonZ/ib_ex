@@ -70,6 +70,7 @@ defmodule IbEx.NewsManagerTest do
 
   defp start_recording_client do
     {:ok, client} = Client.start_link(connection_handler: RecordingConnection)
+    :sys.replace_state(client, fn state -> %{state | status: :connected, api_ready: true} end)
     :ets.insert(:news_manager_test_pids, {client, self()})
     client
   end
@@ -213,6 +214,7 @@ defmodule IbEx.NewsManagerTest do
 
     test "cancels previous subscription when reusing subscription_id", %{pubsub: pubsub} do
       {:ok, client} = Client.start_link(connection_handler: MockConnection)
+      :sys.replace_state(client, fn state -> %{state | status: :connected, api_ready: true} end)
       resolver = start_resolver(client)
       manager = start_manager(client, resolver, pubsub)
 
@@ -607,6 +609,7 @@ defmodule IbEx.NewsManagerTest do
   describe "subscribe/4 with news providers" do
     test "subscribes to a single news provider", %{pubsub: pubsub} do
       {:ok, client} = Client.start_link(connection_handler: MockConnection)
+      :sys.replace_state(client, fn state -> %{state | status: :connected, api_ready: true} end)
       resolver = start_resolver(client)
       manager = start_manager(client, resolver, pubsub)
 
@@ -642,6 +645,7 @@ defmodule IbEx.NewsManagerTest do
   describe "PubSub news_headline from provider subscription" do
     test "broadcasts headlines from provider subscription", %{pubsub: pubsub} do
       {:ok, client} = Client.start_link(connection_handler: MockConnection)
+      :sys.replace_state(client, fn state -> %{state | status: :connected, api_ready: true} end)
       resolver = start_resolver(client)
       manager = start_manager(client, resolver, pubsub)
 
@@ -678,6 +682,7 @@ defmodule IbEx.NewsManagerTest do
   describe "unsubscribe/2 with provider subscriptions" do
     test "unsubscribes provider ref", %{pubsub: pubsub} do
       {:ok, client} = Client.start_link(connection_handler: MockConnection)
+      :sys.replace_state(client, fn state -> %{state | status: :connected, api_ready: true} end)
       resolver = start_resolver(client)
       manager = start_manager(client, resolver, pubsub)
 
@@ -696,6 +701,7 @@ defmodule IbEx.NewsManagerTest do
 
     test "does not broadcast after provider unsubscription", %{pubsub: pubsub} do
       {:ok, client} = Client.start_link(connection_handler: MockConnection)
+      :sys.replace_state(client, fn state -> %{state | status: :connected, api_ready: true} end)
       resolver = start_resolver(client)
       manager = start_manager(client, resolver, pubsub)
 

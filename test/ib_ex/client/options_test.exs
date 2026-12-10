@@ -36,6 +36,7 @@ defmodule IbEx.Client.OptionsTest do
 
   defp start_client do
     {:ok, pid} = Client.start_link(connection_handler: MockConnection)
+    :sys.replace_state(pid, fn state -> %{state | status: :connected, api_ready: true} end)
     pid
   end
 

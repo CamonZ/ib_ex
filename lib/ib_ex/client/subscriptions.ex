@@ -16,6 +16,7 @@ defmodule IbEx.Client.Subscriptions do
   * `{:request_id, integer()}` -- for req_id-correlated conversations and streams
   * `{:global, module()}` -- for global-correlated conversations (no req_id)
   * `{:order_id, integer()}` -- for order lifecycle conversations (future use)
+  * `{:system, reference()}` -- for system-level IB notifications and errors (`id == -1`)
   """
 
   # ---------------------------------------------------------------------------
@@ -226,6 +227,23 @@ defmodule IbEx.Client.Subscriptions do
       {:found, key, entry} -> {:ok, key, entry}
       :not_found -> {:error, :missing_subscription}
     end
+  end
+
+  @doc """
+  Returns all active system-level stream subscription entries.
+  """
+  def system_subscribers(table_ref) do
+    :ets.foldl(
+      fn
+        {{:system, _ref}, %{type: :stream} = entry}, acc ->
+          [entry | acc]
+
+        _other, acc ->
+          acc
+      end,
+      [],
+      table_ref
+    )
   end
 
   def reverse_lookup(table_ref, pid) do

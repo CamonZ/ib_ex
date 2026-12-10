@@ -79,6 +79,7 @@ defmodule IbEx.OrderManagerTest do
 
   defp start_recording_client(next_valid_id) do
     {:ok, client} = Client.start_link(connection_handler: RecordingConnection)
+    :sys.replace_state(client, fn state -> %{state | status: :connected} end)
     :ets.insert(:order_manager_test_pids, {client, self()})
     inject_next_valid_id(client, next_valid_id)
     client
