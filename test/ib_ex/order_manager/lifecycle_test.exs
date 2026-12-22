@@ -1,5 +1,6 @@
 defmodule IbEx.OrderManager.LifecycleTest do
   use ExUnit.Case, async: true
+  use ExUnitProperties
 
   alias IbEx.Client
   alias IbEx.Client.Executions
@@ -403,14 +404,182 @@ defmodule IbEx.OrderManager.LifecycleTest do
       manager = start_manager(client)
       place(manager, client, "a", 7)
 
-      for {name, active} <- [{"Inactive", false}, {"Submitted", true}, {"Filled", false}, {"Submitted", false}] do
+      for {name, active} <- [{"Inactive", false}, {"Submitted", true}, {"Filled", false}] do
         tws(client, status(10, 7, name))
         assert_receive {:order_event, "a", {:order_status, _}}
         assert {:ok, %{active: ^active}} = OrderManager.get(manager, "a")
       end
 
-      assert {:ok, %{status: :filled}} = OrderManager.get(manager, "a")
+      for name <- ["Submitted", "Inactive", "Submitted", "Cancelled", "ApiCancelled"] do
+        tws(client, status(10, 7, name))
+        assert {:ok, %{status: :filled, active: false}} = synced_get(client, manager, "a")
+      end
+
+      refute_received {:order_event, "a", {:order_status, _}}
     end
+
+    test "an outdated filled quantity is neither kept nor published" do
+      client = start_client(10)
+      manager = start_manager(client)
+      place(manager, client, "a", 7)
+
+      tws(client, status(10, 7, "Submitted", filled: "60", remaining: "40", avg_fill_price: 2.0))
+      tws(client, status(10, 7, "PendingCancel", filled: "20", remaining: "80", avg_fill_price: 1.0))
+
+      assert {:ok, order} = synced_get(client, manager, "a")
+      assert order.status == :pending_cancel
+      assert Enum.map([order.filled, order.remaining], &Decimal.to_integer/1) == [60, 40]
+
+      assert_receive {:order_event, "a", {:order_status, %{status: :pending_cancel} = event}}
+      assert Map.take(event, [:filled, :remaining, :avg_price]) == Map.take(order, [:filled, :remaining, :avg_price])
+    end
+  end
+
+  # ---------------------------------------------------------------------------
+  # Random sequences
+  # ---------------------------------------------------------------------------
+
+  describe "any sequence of messages" do
+    property "answers the placement, keeps a fill final and never lowers the filled quantity" do
+      check all(messages <- list_of(message(), max_length: 25), max_runs: 150) do
+        client = start_client(10)
+        manager = start_manager(client)
+        {task, %{order_id: order_id}} = place_async(manager, "a", timeout: 40)
+
+        Enum.reduce(messages, nil, fn message, previous ->
+          deliver(client, order_id, message)
+          assert {:ok, order} = synced_get(client, manager, "a")
+          check_step(previous, order)
+          order
+        end)
+
+        assert answered?(Task.await(task))
+        assert {:ok, order} = synced_get(client, manager, "a")
+
+        events = published_statuses()
+        after_fill = Enum.drop_while(events, &(&1.status != :filled))
+        assert Enum.all?(after_fill, &(&1.status == :filled))
+        if after_fill != [], do: assert(%{status: :filled, active: false} = order)
+        assert events == Enum.sort_by(events, & &1.filled, Decimal)
+
+        stop(manager, client)
+      end
+    end
+
+    property "order IDs only go up and never meet request IDs" do
+      operation =
+        one_of([
+          constant(:reserve),
+          constant(:place),
+          constant(:request),
+          tuple({constant(:place_with), integer(1..500)}),
+          tuple({constant(:next_valid_id), integer(1..500)}),
+          tuple({constant(:reconnect), integer(1..500)})
+        ])
+
+      check all(first <- integer(1..500), operations <- list_of(operation, max_length: 30), max_runs: 150) do
+        client = start_client(first)
+
+        Enum.reduce(operations, {0, 1_999_999_999}, fn operation, {last_order, last_request} = last ->
+          case operation do
+            :reserve ->
+              {:ok, id} = Client.reserve_order_id(client)
+              assert id > last_order and id < 2_000_000_000
+              {id, last_request}
+
+            :place ->
+              {:ok, _} = Orders.place(client, contract(), order())
+              assert_receive {:sent, %Proto.PlaceOrderRequest{order_id: id}}
+              assert id > last_order and id < 2_000_000_000
+              {id, last_request}
+
+            {:place_with, id} ->
+              {:ok, _} = Orders.place(client, contract(), order(), order_id: id)
+              assert_receive {:sent, %Proto.PlaceOrderRequest{order_id: ^id}}
+              {max(id, last_order), last_request}
+
+            :request ->
+              task = Task.async(fn -> Executions.request(client) end)
+              assert_receive {:sent, %Proto.ExecutionRequest{req_id: id}}
+              assert id > last_request
+              tws(client, %Proto.ExecutionDetailsEnd{req_id: id})
+              assert {:ok, []} = Task.await(task)
+              {last_order, id}
+
+            {:next_valid_id, id} ->
+              tws(client, %Proto.NextValidId{order_id: id})
+              last
+
+            {:reconnect, id} ->
+              Client.connection_closed(client)
+              connect(client, id)
+              last
+          end
+        end)
+
+        GenServer.stop(client)
+      end
+    end
+  end
+
+  defp message do
+    names = ~w(ApiPending PendingSubmit PendingCancel PreSubmitted Submitted Filled Cancelled Inactive ApiCancelled New)
+    perm_id = member_of([0, 7])
+
+    frequency([
+      {6, tuple({constant(:status), member_of(names), integer(0..100), perm_id})},
+      {2, tuple({constant(:open_order), member_of(names), constant(7)})},
+      {2, tuple({constant(:execution), integer(1..3), integer(1..2)})},
+      {1, tuple({constant(:commission), integer(1..3)})},
+      {2, tuple({constant(:error), member_of([201, 202, 399, 104, 2109])})},
+      {1, constant(:reconnect)}
+    ])
+  end
+
+  defp deliver(client, id, {:status, name, filled, perm_id}) do
+    tws(client, status(id, perm_id, name, filled: "#{filled}", remaining: "#{100 - filled}"))
+  end
+
+  defp deliver(client, id, {:open_order, name, perm_id}), do: tws(client, open_order(id, perm_id, [], name))
+  defp deliver(client, id, {:execution, n, version}), do: tws(client, execution("e#{n}.0#{version}", id, 7))
+  defp deliver(client, _id, {:commission, n}), do: tws(client, commission_report("e#{n}.01", 1.0))
+  defp deliver(client, id, {:error, code}), do: tws(client, error(id, code))
+
+  defp deliver(client, _id, :reconnect) do
+    Client.connection_closed(client)
+    connect(client, 10)
+  end
+
+  defp check_step(%{status: :filled}, order), do: assert(%{status: :filled, active: false} = order)
+
+  defp check_step(%{status: status}, order) when status in [:cancelled, :api_cancelled] do
+    assert order.status in [:filled, :cancelled, :api_cancelled]
+    refute order.active
+  end
+
+  defp check_step(_previous, _order), do: :ok
+
+  defp answered?(reply), do: reply == :ok or match?({tag, _} when tag in [:error, :unknown], reply)
+
+  defp published_statuses do
+    receive do
+      {:order_event, "a", {:order_status, event}} -> [event | published_statuses()]
+      {:order_event, _, _} -> published_statuses()
+      {:sent, _} -> published_statuses()
+    after
+      0 -> []
+    end
+  end
+
+  # Everything sent through the client before this call has been applied when it returns
+  defp synced_get(client, manager, id) do
+    Client.ready?(client)
+    OrderManager.get(manager, id)
+  end
+
+  defp stop(manager, client) do
+    GenServer.stop(manager)
+    GenServer.stop(client)
   end
 
   describe "place/6 options" do
@@ -478,8 +647,8 @@ defmodule IbEx.OrderManager.LifecycleTest do
 
       # The status that follows does not hide the rejection
       tws(client, status(10, 7, "Inactive"))
-      assert_receive {:order_event, "a", {:order_status, %{status: :inactive}}}
-      assert {:ok, %{status: :rejected}} = OrderManager.get(manager, "a")
+      assert {:ok, %{status: :rejected, active: false}} = synced_get(client, manager, "a")
+      refute_received {:order_event, "a", {:order_status, _}}
     end
 
     test "warnings do not end the placement" do

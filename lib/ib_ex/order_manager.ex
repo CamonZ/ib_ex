@@ -42,7 +42,8 @@ defmodule IbEx.OrderManager do
 
   * `{:order_status, %{status: atom | String.t(), filled: Decimal.t(), remaining: Decimal.t(), avg_price: Decimal.t()}}`
     -- also carries `perm_id`, `session_order_id` and `why_held`. A status this library does not
-    know is passed on as the string TWS sent.
+    know is passed on as the string TWS sent. A late status that the order is already past, such as
+    `:submitted` or `:cancelled` after `:filled`, is not published (see `IbEx.OrderManager.OrderState`).
   * `{:order_accepted, %{}}`
   * `{:order_error, %{code: integer, message: String.t(), rejected: boolean}}` -- also carries
     `session_order_id` and `advanced_order_reject_json`. TWS reports warnings the same way as errors;
@@ -84,6 +85,7 @@ defmodule IbEx.OrderManager do
   alias IbEx.Client.Types
   alias IbEx.Client.Utils
   alias IbEx.OrderManager.OrderBuilder
+  alias IbEx.OrderManager.OrderState
 
   # ---------------------------------------------------------------------------
   # Types
@@ -215,23 +217,6 @@ defmodule IbEx.OrderManager do
     to them is not known; they are left as they are.
   """
   @type recovery_summary :: %{open: [order_id()], completed: [order_id()], unresolved: [order_id()]}
-
-  @status_mapping %{
-    "ApiPending" => :api_pending,
-    "PendingSubmit" => :pending_submit,
-    "PendingCancel" => :pending_cancel,
-    "PreSubmitted" => :pre_submitted,
-    "Submitted" => :submitted,
-    "Filled" => :filled,
-    "Cancelled" => :cancelled,
-    "Inactive" => :inactive,
-    "ApiCancelled" => :api_cancelled
-  }
-
-  @terminal_statuses [:filled, :cancelled, :api_cancelled, :inactive, :rejected]
-  @working_statuses [:api_pending, :pending_submit, :pending_cancel, :pre_submitted, :submitted]
-  # An inactive order can be activated again, and a working status outweighs an earlier error
-  @revivable_statuses [:inactive, :rejected]
 
   # Client errors returned before anything is written to the connection
   @not_sent [:not_connected, :not_ready, :order_id_out_of_range, :order_id_in_use, :encode_error]
@@ -535,7 +520,7 @@ defmodule IbEx.OrderManager do
 
   def handle_info({:ib_ex, ref, %Proto.OrderStatus{} = msg}, state) do
     id = locate(state, ref, msg.perm_id, msg.client_id, msg.order_id)
-    status = map_status(msg.status)
+    status = OrderState.from_tws(msg.status)
 
     event =
       {:order_status,
@@ -550,7 +535,6 @@ defmodule IbEx.OrderManager do
        }}
 
     state = acknowledge(state, id, msg.perm_id, status)
-    broadcast(state, id, event)
     {:noreply, apply_status(state, id, event)}
   end
 
@@ -747,27 +731,18 @@ defmodule IbEx.OrderManager do
   # Applying TWS messages
   # ---------------------------------------------------------------------------
 
-  defp apply_status(state, nil, _event), do: state
+  defp apply_status(state, nil, event) do
+    broadcast(state, nil, event)
+    state
+  end
 
-  defp apply_status(state, id, {:order_status, event}) do
-    entry = fetch_entry(state, id)
-    updated = Map.merge(entry, Map.take(event, [:status, :filled, :remaining, :avg_price]))
+  defp apply_status(state, id, {:order_status, update}) do
+    case OrderState.apply_status(fetch_entry(state, id), update) do
+      {:ok, entry} ->
+        broadcast(state, id, {:order_status, Map.merge(update, Map.take(entry, [:filled, :remaining, :avg_price]))})
+        store(state, entry)
 
-    cond do
-      event.status == :inactive and entry.status == :rejected ->
-        state
-
-      event.status in @terminal_statuses ->
-        store(state, %{updated | active: false})
-
-      entry.active ->
-        store(state, updated)
-
-      entry.status in @revivable_statuses and event.status in @working_statuses ->
-        store(state, %{updated | active: true})
-
-      # A late working status does not reopen a filled or cancelled order
-      true ->
+      :ignore ->
         state
     end
   end
@@ -793,11 +768,11 @@ defmodule IbEx.OrderManager do
         }
 
         # An order adopted from an execution has no status until now
-        reported = msg.order_state && map_status(msg.order_state.status)
+        reported = msg.order_state && OrderState.from_tws(msg.order_state.status)
 
         entry =
           if entry.origin == :adopted and is_nil(entry.status),
-            do: %{entry | status: reported, active: entry.active and reported not in @terminal_statuses},
+            do: %{entry | status: reported, active: entry.active and not OrderState.terminal?(reported)},
             else: entry
 
         state |> store(entry) |> announce_accepted(id)
@@ -808,7 +783,7 @@ defmodule IbEx.OrderManager do
   defp adopt_open_order(state, _msg, %Proto.Order{what_if: true}), do: state
 
   defp adopt_open_order(state, msg, order) do
-    status = msg.order_state && map_status(msg.order_state.status)
+    status = msg.order_state && OrderState.from_tws(msg.order_state.status)
 
     {_id, state} =
       adopt(state, order.perm_id, order.order_ref, %{
@@ -818,7 +793,7 @@ defmodule IbEx.OrderManager do
         contract: msg.contract,
         order: order,
         status: status,
-        active: status not in @terminal_statuses
+        active: not OrderState.terminal?(status)
       })
 
     state
@@ -1130,10 +1105,15 @@ defmodule IbEx.OrderManager do
         acknowledged: true,
         perm_id: positive_or_nil(order.perm_id) || entry.perm_id,
         order: entry.order || order,
-        status: details.status || entry.status,
-        filled: details.filled || entry.filled,
-        remaining: details.remaining || entry.remaining
+        status: details.status || entry.status
     }
+
+    entry =
+      OrderState.put_quantities(entry, %{
+        filled: details.filled,
+        remaining: details.remaining || entry.remaining,
+        avg_price: entry.avg_price
+      })
 
     event =
       entry
@@ -1147,10 +1127,8 @@ defmodule IbEx.OrderManager do
   defp completed_status(nil), do: nil
 
   defp completed_status(order_state) do
-    case map_status(order_state.status) do
-      status when status in @terminal_statuses -> status
-      _ -> presence(order_state.completed_status)
-    end
+    status = OrderState.from_tws(order_state.status)
+    if OrderState.terminal?(status), do: status, else: presence(order_state.completed_status)
   end
 
   defp remaining(total, filled) do
@@ -1303,8 +1281,6 @@ defmodule IbEx.OrderManager do
   # ---------------------------------------------------------------------------
   # Helpers
   # ---------------------------------------------------------------------------
-
-  defp map_status(status), do: Map.get(@status_mapping, status, status)
 
   defp own_client?(state, client_id), do: client_id in [nil, state.client_id]
 
