@@ -19,6 +19,14 @@ defmodule IbEx.Client do
   * Next valid ID (used as the order ID sequence for order placement)
   * Info messages regarding which data farms are connected
 
+  ## Request IDs and order IDs
+
+  TWS reports errors with one `id` field shared by requests and orders. The client keeps
+  the two apart by range: order IDs follow the `NextValidId` sequence, request IDs come
+  from a reserved range above it (see `IbEx.Client.Subscriptions`). An order ID is never
+  handed out twice, even when several orders are placed before TWS sends a new
+  `NextValidId`, or when TWS sends a lower one after a reconnect.
+
   """
 
   use GenServer
@@ -34,6 +42,7 @@ defmodule IbEx.Client do
             connection_timestamp: nil,
             managed_accounts: nil,
             next_valid_id: nil,
+            last_order_id: nil,
             subscriptions_table_ref: nil,
             trace_messages: false,
             auto_reconnect: true
@@ -43,6 +52,7 @@ defmodule IbEx.Client do
   alias IbEx.Client.Conversations
   alias IbEx.Client.Messages
   alias IbEx.Client.Messages.Responses
+  alias IbEx.Client.Proto.Protobuf, as: Proto
   alias IbEx.Client.Subscriptions
   alias IbEx.Client.Types
 
@@ -68,6 +78,19 @@ defmodule IbEx.Client do
     GenServer.call(pid, {:request, proto_msg, opts}, timeout)
   end
 
+  @doc """
+  Sends a streaming request and delivers its responses to the caller as `{:ib_ex, ref, msg}`.
+
+  ## Options for `PlaceOrderRequest`
+
+  * `:order_id` -- send the order under this ID instead of allocating one. Use an ID from
+    `reserve_order_id/1` for a new order, or the ID of an existing order to modify it. If the
+    caller already holds the order's subscription, the same `ref` is returned.
+  * `:cancel_on_exit` -- whether TWS is told to cancel the order when the subscriber dies
+    (default: `true`)
+
+  Returns `{:ok, ref}` or `{:error, reason}`.
+  """
   def subscribe(pid, proto_msg, opts \\ []) do
     GenServer.call(pid, {:subscribe, self(), proto_msg, opts})
   end
@@ -107,6 +130,49 @@ defmodule IbEx.Client do
   @spec subscribe_system(GenServer.server()) :: {:ok, reference()}
   def subscribe_system(pid) do
     GenServer.call(pid, {:subscribe_system, self()})
+  end
+
+  @doc """
+  Registers the caller to receive `{:ib_ex, ref, msg}` for all order activity on the connection.
+
+  `msg` is one of:
+
+  * `%Proto.OpenOrder{}`, `%Proto.OrderStatus{}`, `%Proto.OrderBound{}`, for any order TWS reports,
+    including orders from other API clients or entered manually
+  * `%Proto.ExecutionDetails{}` for live executions (responses to an execution request go to the requester)
+  * `%Proto.CommissionAndFeesReport{}`
+  * `{:error, %IbEx.Client.Types.Error{}}` for errors that carry an order ID
+  * `{:connection, :up}` when the API session becomes ready and `{:connection, :down}` when it is lost
+
+  Messages keep arriving after an order reaches a terminal status. A message already delivered to
+  the caller through its own `PlaceOrderRequest` subscription is not delivered twice.
+
+  Returns `{:ok, subscription_ref}`.
+  """
+  @spec subscribe_orders(GenServer.server()) :: {:ok, reference()}
+  def subscribe_orders(pid) do
+    GenServer.call(pid, {:subscribe_orders, self()})
+  end
+
+  @doc """
+  Reserves the next order ID, to be passed as `:order_id` when placing an order.
+
+  Lets a caller know the ID before the order is sent. A reserved ID is never handed out again.
+  """
+  @spec reserve_order_id(GenServer.server()) ::
+          {:ok, integer()} | {:error, :not_connected | :not_ready | :order_id_out_of_range}
+  def reserve_order_id(pid) do
+    GenServer.call(pid, :reserve_order_id)
+  end
+
+  @doc """
+  Returns the API client ID of this connection.
+
+  Order IDs are only unique within a client ID.
+  """
+  @spec client_id(GenServer.server()) :: integer()
+  def client_id(pid) do
+    GenServer.call(pid, :client_id)
   end
 
   @doc """
@@ -193,6 +259,7 @@ defmodule IbEx.Client do
       optional_capabilities: optional_capabilities(state)
     }
 
+    Subscriptions.reserve_request_ids(state.subscriptions_table_ref)
     {:ok, encoded} = Messages.Requests.encode_request(start_api_msg)
     Connection.send_message(state.connection, encoded)
 
@@ -204,6 +271,9 @@ defmodule IbEx.Client do
 
   # Triggered by the Connection process once the connection is open
   def handle_cast(:connection_opened, state) do
+    # A session that was still marked ready was lost without a :connection_closed
+    if state.api_ready, do: notify_connection(:down, state)
+
     {:noreply, state, {:continue, :init_connection}}
   end
 
@@ -216,6 +286,8 @@ defmodule IbEx.Client do
 
   def handle_cast(:connection_closed, state) do
     Logger.warning("Connection lost, status set to :disconnected")
+
+    if state.api_ready, do: notify_connection(:down, state)
 
     {:noreply, %{state | status: :disconnected, api_ready: false, server_version: nil, connection_timestamp: nil}}
   end
@@ -239,11 +311,13 @@ defmodule IbEx.Client do
 
       {:ok, %IbEx.Client.Proto.Protobuf.NextValidId{} = msg} ->
         maybe_trace(msg, state)
+        Subscriptions.reserve_request_ids(state.subscriptions_table_ref)
+        unless Map.get(state, :api_ready), do: notify_connection(:up, state)
         {:noreply, Map.merge(state, %{next_valid_id: msg.order_id, api_ready: true})}
 
       {:ok, msg} ->
         maybe_trace(msg, state)
-        dispatch_message(msg, state.subscriptions_table_ref)
+        dispatch_message(msg, state)
         {:noreply, state}
 
       _ ->
@@ -268,22 +342,38 @@ defmodule IbEx.Client do
     end
   end
 
+  def handle_call({:subscribe, subscriber, %Proto.PlaceOrderRequest{} = proto_msg, opts}, _from, state) do
+    with :ok <- check_ready(state),
+         {:ok, order_id, state} <- take_order_id(opts[:order_id], state),
+         {:ok, registration, subscription_ref} <- register_order_stream(state, order_id, subscriber, proto_msg, opts) do
+      case send_to_tws(state, %{proto_msg | order_id: order_id}) do
+        :ok ->
+          unless opts[:order_id], do: send_to_tws(state, %Proto.IdsRequest{num_ids: 1})
+          {:reply, {:ok, subscription_ref}, state}
+
+        {:error, reason} ->
+          if registration == :new, do: cleanup_failed_stream(state.subscriptions_table_ref, subscription_ref)
+          {:reply, {:error, reason}, state}
+      end
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
   def handle_call({:subscribe, subscriber, %message_type{} = proto_msg, _opts}, _from, state) do
     with :ok <- check_ready(state),
-         next_valid_id = order_id_for_correlation(message_type, state),
          {:ok, req_id, subscription_ref} <-
            Conversations.register_stream(
              state.subscriptions_table_ref,
              message_type,
              subscriber,
-             next_valid_id,
+             nil,
              proto_msg
            ) do
       proto_msg = set_correlation_id(message_type, proto_msg, req_id)
 
       case send_to_tws(state, proto_msg) do
         :ok ->
-          maybe_request_next_valid_id(message_type, state)
           {:reply, {:ok, subscription_ref}, state}
 
         {:error, reason} ->
@@ -318,7 +408,20 @@ defmodule IbEx.Client do
   end
 
   def handle_call(:next_valid_id, _from, state) do
-    {:reply, state.next_valid_id, state}
+    {:reply, next_order_id(state), state}
+  end
+
+  def handle_call(:reserve_order_id, _from, state) do
+    with :ok <- check_ready(state),
+         {:ok, order_id, state} <- take_order_id(nil, state) do
+      {:reply, {:ok, order_id}, state}
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  def handle_call(:client_id, _from, state) do
+    {:reply, state.client_id, state}
   end
 
   def handle_call({:subscribe_global, subscriber, request_module}, _from, state) do
@@ -332,13 +435,11 @@ defmodule IbEx.Client do
   end
 
   def handle_call({:subscribe_system, subscriber}, _from, state) do
-    table_ref = state.subscriptions_table_ref
-    subscription_ref = make_ref()
-    key = {:system, subscription_ref}
-    monitor_ref = Process.monitor(subscriber)
+    {:reply, {:ok, register_listener(state, :system, subscriber)}, state}
+  end
 
-    Subscriptions.register_stream(table_ref, key, subscriber, monitor_ref, subscription_ref, :system)
-    {:reply, {:ok, subscription_ref}, state}
+  def handle_call({:subscribe_orders, subscriber}, _from, state) do
+    {:reply, {:ok, register_listener(state, :orders, subscriber)}, state}
   end
 
   def handle_call(:ready?, _from, state) do
@@ -364,6 +465,9 @@ defmodule IbEx.Client do
     table_ref = state.subscriptions_table_ref
 
     case Subscriptions.lookup_by_monitor_ref(table_ref, monitor_ref) do
+      {:ok, key, %{cancel_on_exit: false}} ->
+        Subscriptions.remove_subscription(table_ref, key)
+
       {:ok, key, entry} ->
         cancel_stream(state, table_ref, key, entry)
 
@@ -472,32 +576,77 @@ defmodule IbEx.Client do
 
   defp copy_cancel_fields(cancel, _request), do: cancel
 
-  defp order_id_for_correlation(message_type, state) do
-    case Conversations.conversation_for(message_type) do
-      {:ok, %{correlation: :order_id}} -> state.next_valid_id
-      _ -> nil
+  defp register_listener(state, kind, subscriber) do
+    subscription_ref = make_ref()
+    monitor_ref = Process.monitor(subscriber)
+
+    Subscriptions.register_stream(
+      state.subscriptions_table_ref,
+      {kind, subscription_ref},
+      subscriber,
+      monitor_ref,
+      subscription_ref,
+      kind
+    )
+
+    subscription_ref
+  end
+
+  defp register_order_stream(state, order_id, subscriber, request, opts) do
+    table_ref = state.subscriptions_table_ref
+    key = {:order_id, order_id}
+
+    case Subscriptions.lookup(table_ref, key) do
+      {:ok, %{subscriber: ^subscriber, subscription_ref: subscription_ref}} ->
+        {:ok, :existing, subscription_ref}
+
+      {:ok, _entry} ->
+        {:error, :order_id_in_use}
+
+      {:error, :missing_subscription} ->
+        subscription_ref = make_ref()
+        monitor_ref = Process.monitor(subscriber)
+
+        Subscriptions.register_stream(
+          table_ref,
+          key,
+          subscriber,
+          monitor_ref,
+          subscription_ref,
+          Proto.PlaceOrderRequest,
+          request,
+          Keyword.take(opts, [:cancel_on_exit])
+        )
+
+        {:ok, :new, subscription_ref}
     end
   end
 
-  defp maybe_request_next_valid_id(message_type, state) do
-    case Conversations.conversation_for(message_type) do
-      {:ok, %{correlation: :order_id}} ->
-        send_to_tws(state, %IbEx.Client.Proto.Protobuf.IdsRequest{num_ids: 1})
+  # Highest of the sequence reported by TWS and what this client already used, so an ID is not
+  # reused while a new NextValidId is still on its way.
+  defp next_order_id(%{next_valid_id: next_valid_id, last_order_id: nil}), do: next_valid_id
+  defp next_order_id(%{next_valid_id: nil}), do: nil
+  defp next_order_id(%{next_valid_id: next_valid_id, last_order_id: last}), do: max(next_valid_id, last + 1)
 
-      _ ->
-        :ok
+  defp take_order_id(requested, state) do
+    order_id = requested || next_order_id(state)
+
+    cond do
+      is_nil(order_id) -> {:error, :not_ready}
+      order_id >= Subscriptions.first_reserved_request_id() -> {:error, :order_id_out_of_range}
+      true -> {:ok, order_id, %{state | last_order_id: max(order_id, state.last_order_id || order_id)}}
     end
   end
 
   defp set_correlation_id(message_type, proto_msg, id) do
     case Conversations.conversation_for(message_type) do
       {:ok, %{correlation: :global}} -> proto_msg
-      {:ok, %{correlation: :order_id}} -> %{proto_msg | order_id: id}
       _ -> %{proto_msg | req_id: id}
     end
   end
 
-  defp dispatch_message(%Types.Error{id: id} = error, table_ref) when is_integer(id) and id > 0 do
+  defp dispatch_message(%Types.Error{id: id} = error, state) when is_integer(id) and id > 0 do
+    table_ref = state.subscriptions_table_ref
     key = {:request_id, id}
 
     case Subscriptions.lookup(table_ref, key) do
@@ -508,32 +657,71 @@ defmodule IbEx.Client do
         send(subscriber, {:ib_ex, ref, {:error, error}})
 
       _ ->
-        :ok
+        if id < Subscriptions.first_reserved_request_id(), do: dispatch_order_error(error, table_ref)
     end
   end
 
-  defp dispatch_message(%Types.Error{} = error, table_ref) do
-    dispatch_system_message(error, table_ref)
+  defp dispatch_message(%Types.Error{} = error, state) do
+    dispatch_system_message(error, state.subscriptions_table_ref)
   end
 
-  defp dispatch_message(%Types.Info{} = info, table_ref) do
-    dispatch_system_message(info, table_ref)
+  defp dispatch_message(%Types.Info{} = info, state) do
+    dispatch_system_message(info, state.subscriptions_table_ref)
   end
 
-  defp dispatch_message(%module{} = msg, table_ref) do
+  defp dispatch_message(%module{} = msg, state)
+       when module in [Proto.OpenOrder, Proto.OrderStatus, Proto.OrderBound] do
+    dispatch_order_message(module, msg, state)
+  end
+
+  # Live executions carry no request ID (TWS sends -1)
+  defp dispatch_message(%Proto.ExecutionDetails{req_id: req_id} = msg, state) when req_id in [nil, -1] do
+    notify_order_subscribers(msg, state.subscriptions_table_ref)
+    dispatch_by_module(Proto.ExecutionDetails, msg, state.subscriptions_table_ref)
+  end
+
+  defp dispatch_message(%Proto.CommissionAndFeesReport{} = msg, state) do
+    notify_order_subscribers(msg, state.subscriptions_table_ref)
+    dispatch_by_module(Proto.CommissionAndFeesReport, msg, state.subscriptions_table_ref)
+  end
+
+  defp dispatch_message(%module{} = msg, state) do
+    table_ref = state.subscriptions_table_ref
+
     case Map.get(msg, :req_id) do
-      nil ->
-        case Map.get(msg, :order_id) do
-          nil -> dispatch_by_module(module, msg, table_ref)
-          order_id -> dispatch_by_order_id({:order_id, order_id}, msg, module, table_ref)
-        end
-
-      req_id ->
-        dispatch_by_req_id({:request_id, req_id}, msg, module, table_ref)
+      nil -> dispatch_by_module(module, msg, table_ref)
+      req_id -> dispatch_by_req_id({:request_id, req_id}, msg, module, table_ref)
     end
   end
 
-  defp dispatch_message(_msg, _table_ref), do: :ok
+  defp dispatch_message(_msg, _state), do: :ok
+
+  defp dispatch_order_error(error, table_ref) do
+    subscriber =
+      case Subscriptions.lookup(table_ref, {:order_id, error.id}) do
+        {:ok, %{type: :stream, subscriber: subscriber, subscription_ref: ref}} ->
+          send(subscriber, {:ib_ex, ref, {:error, error}})
+          subscriber
+
+        _ ->
+          nil
+      end
+
+    notify_order_subscribers({:error, error}, table_ref, subscriber)
+  end
+
+  defp notify_connection(_status, %{subscriptions_table_ref: nil}), do: :ok
+
+  defp notify_connection(status, state),
+    do: notify_order_subscribers({:connection, status}, state.subscriptions_table_ref)
+
+  # `already_notified` is the pid that received the message through the order's own subscription
+  defp notify_order_subscribers(msg, table_ref, already_notified \\ nil) do
+    table_ref
+    |> Subscriptions.order_subscribers()
+    |> Enum.reject(&(&1.subscriber == already_notified))
+    |> Enum.each(fn %{subscriber: subscriber, subscription_ref: ref} -> send(subscriber, {:ib_ex, ref, msg}) end)
+  end
 
   defp dispatch_system_message(msg, table_ref) do
     table_ref
@@ -556,10 +744,15 @@ defmodule IbEx.Client do
     end
   end
 
-  defp dispatch_by_order_id(key, msg, module, table_ref) do
-    case Subscriptions.lookup(table_ref, key) do
+  defp dispatch_order_message(module, msg, state) do
+    table_ref = state.subscriptions_table_ref
+    key = {:order_id, msg.order_id}
+
+    case own_order?(msg, state.client_id) && Subscriptions.lookup(table_ref, key) do
       {:ok, %{type: :stream, subscriber: subscriber, subscription_ref: ref} = entry} ->
         send(subscriber, {:ib_ex, ref, msg})
+        notify_order_subscribers(msg, table_ref, subscriber)
+        maybe_append_open_order(msg, table_ref)
 
         if terminal_order_status?(module, msg) do
           Process.demonitor(entry.monitor_ref, [:flush])
@@ -567,9 +760,24 @@ defmodule IbEx.Client do
         end
 
       _ ->
+        notify_order_subscribers(msg, table_ref)
         dispatch_by_module(module, msg, table_ref)
     end
   end
+
+  # Order IDs are only unique per API client, so another client's order must not match ours
+  defp own_order?(%Proto.OpenOrder{order: %Proto.Order{client_id: id}}, client_id), do: id in [nil, client_id]
+  defp own_order?(%Proto.OpenOrder{}, _client_id), do: true
+  defp own_order?(%{client_id: id}, client_id), do: id in [nil, client_id]
+
+  # An order with its own subscription still belongs in the result of an open orders request
+  defp maybe_append_open_order(%Proto.OpenOrder{} = msg, table_ref) do
+    for request_module <- [Proto.OpenOrdersRequest, Proto.AllOpenOrdersRequest] do
+      Subscriptions.append_response(table_ref, {:global, request_module}, msg)
+    end
+  end
+
+  defp maybe_append_open_order(_msg, _table_ref), do: :ok
 
   defp handle_conversation_response(table_ref, key, msg, module, entry) do
     {:ok, shape} = Conversations.conversation_for(entry.request_module)
@@ -636,6 +844,6 @@ defmodule IbEx.Client do
   defp maybe_trace(_msg, _state), do: :ok
 
   defp terminal_order_status?(module, msg) do
-    module == IbEx.Client.Proto.Protobuf.OrderStatus and msg.status in @terminal_order_statuses
+    module == Proto.OrderStatus and msg.status in @terminal_order_statuses
   end
 end

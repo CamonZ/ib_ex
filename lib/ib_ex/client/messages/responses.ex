@@ -137,7 +137,8 @@ defmodule IbEx.Client.Messages.Responses do
     fields = %{
       id: proto.id,
       code: proto.error_code,
-      message: proto.error_msg
+      message: proto.error_msg,
+      advanced_order_reject_json: proto.advanced_order_reject_json
     }
 
     if proto.id == -1 do

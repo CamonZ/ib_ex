@@ -15,9 +15,22 @@ defmodule IbEx.Client.Subscriptions do
 
   * `{:request_id, integer()}` -- for req_id-correlated conversations and streams
   * `{:global, module()}` -- for global-correlated conversations (no req_id)
-  * `{:order_id, integer()}` -- for order lifecycle conversations (future use)
+  * `{:order_id, integer()}` -- for order lifecycle conversations
   * `{:system, reference()}` -- for system-level IB notifications and errors (`id == -1`)
+  * `{:orders, reference()}` -- for subscribers to all order activity
+
+  ## Request IDs and order IDs
+
+  TWS reports errors with a single `id` field that holds either a request ID or an
+  order ID, so the two must never overlap. Order IDs follow the sequence TWS hands
+  out and stay below `first_reserved_request_id/0`. Once an API session starts,
+  request IDs are allocated only from that value up to the largest 32-bit integer.
+  The split is fixed, so it does not depend on the current `NextValidId` and holds
+  across reconnects.
   """
+
+  @first_reserved_request_id 2_000_000_000
+  @last_request_id 2_147_483_647
 
   # ---------------------------------------------------------------------------
   # Initialization
@@ -38,8 +51,31 @@ defmodule IbEx.Client.Subscriptions do
   """
   def allocate_request_id(table_ref) do
     [message_request_ids: next_request_id] = :ets.lookup(table_ref, :message_request_ids)
-    :ets.update_counter(table_ref, :message_request_ids, {2, 1})
+    :ets.update_counter(table_ref, :message_request_ids, {2, 1, @last_request_id, @first_reserved_request_id})
     next_request_id
+  end
+
+  @doc """
+  The lowest ID reserved for requests. Order IDs are always below it.
+  """
+  @spec first_reserved_request_id() :: pos_integer()
+  def first_reserved_request_id, do: @first_reserved_request_id
+
+  @doc """
+  Moves request ID allocation into the range reserved for requests.
+
+  Called when an API session starts. Does nothing if the counter is already there,
+  so IDs keep increasing across reconnects.
+  """
+  @spec reserve_request_ids(:ets.table()) :: :ok
+  def reserve_request_ids(table_ref) do
+    [message_request_ids: next_request_id] = :ets.lookup(table_ref, :message_request_ids)
+
+    if next_request_id < @first_reserved_request_id do
+      :ets.insert(table_ref, {:message_request_ids, @first_reserved_request_id})
+    end
+
+    :ok
   end
 
   # ---------------------------------------------------------------------------
@@ -83,8 +119,21 @@ defmodule IbEx.Client.Subscriptions do
   an opaque subscription reference, and the request module.
 
   The ETS key is the tagged tuple passed as `key` (e.g. `{:request_id, 1}`).
+
+  ## Options
+
+  * `:cancel_on_exit` -- whether TWS should be told to cancel when the subscriber dies (default: `true`)
   """
-  def register_stream(table_ref, key, subscriber, monitor_ref, subscription_ref, request_module, request \\ nil)
+  def register_stream(
+        table_ref,
+        key,
+        subscriber,
+        monitor_ref,
+        subscription_ref,
+        request_module,
+        request \\ nil,
+        opts \\ []
+      )
       when is_tuple(key) do
     entry = %{
       type: :stream,
@@ -92,7 +141,8 @@ defmodule IbEx.Client.Subscriptions do
       monitor_ref: monitor_ref,
       subscription_ref: subscription_ref,
       request_module: request_module,
-      request: request
+      request: request,
+      cancel_on_exit: Keyword.get(opts, :cancel_on_exit, true)
     }
 
     :ets.insert(table_ref, {key, entry})
@@ -232,10 +282,17 @@ defmodule IbEx.Client.Subscriptions do
   @doc """
   Returns all active system-level stream subscription entries.
   """
-  def system_subscribers(table_ref) do
+  def system_subscribers(table_ref), do: subscribers_of(table_ref, :system)
+
+  @doc """
+  Returns all active stream subscription entries for order activity.
+  """
+  def order_subscribers(table_ref), do: subscribers_of(table_ref, :orders)
+
+  defp subscribers_of(table_ref, kind) do
     :ets.foldl(
       fn
-        {{:system, _ref}, %{type: :stream} = entry}, acc ->
+        {{^kind, _ref}, %{type: :stream} = entry}, acc ->
           [entry | acc]
 
         _other, acc ->

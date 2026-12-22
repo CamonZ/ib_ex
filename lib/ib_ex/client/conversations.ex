@@ -505,12 +505,21 @@ defmodule IbEx.Client.Conversations do
     case conversation_for(request_module) do
       {:ok, shape} ->
         {key, req_id} = build_key(shape.correlation, table_ref, request_module)
+        cancel_replaced_timer(table_ref, key)
         timer_ref = Process.send_after(client_pid, {:request_timeout, key}, timeout)
         Subscriptions.register_request(table_ref, key, from, timer_ref, request_module)
         {:ok, key, req_id}
 
       :error ->
         :error
+    end
+  end
+
+  # A global request reuses its key, so the timer of an abandoned request must not end the new one
+  defp cancel_replaced_timer(table_ref, key) do
+    case Subscriptions.lookup(table_ref, key) do
+      {:ok, %{type: :request, timer_ref: timer_ref}} when is_reference(timer_ref) -> Process.cancel_timer(timer_ref)
+      _ -> :ok
     end
   end
 

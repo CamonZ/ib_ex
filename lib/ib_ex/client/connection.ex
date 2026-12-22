@@ -100,6 +100,7 @@ defmodule IbEx.Client.Connection do
         Logger.error("Error sending message: #{inspect(reason)}")
 
         if state.auto_reconnect do
+          Client.connection_closed(state.client)
           {:reply, {:error, reason}, schedule_reconnect(%{state | socket: nil})}
         else
           {:stop, {:send_error, reason}, {:error, reason}, %{state | socket: nil}}
