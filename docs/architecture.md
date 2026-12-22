@@ -36,7 +36,8 @@ GenServer that coordinates all communication with TWS. Manages connection lifecy
 - `status` - `:disconnected` → `:connecting` → `:connected`
 - `server_version` - TWS server version (gates feature availability)
 - `subscriptions_table_ref` - ETS table for request→subscriber mapping
-- `next_valid_id` - Order ID counter from TWS
+- `next_valid_id` - Order ID sequence last reported by TWS
+- `last_order_id` - Highest order ID this client has used or reserved
 - `trace_messages` - Debug flag for logging message flow
 
 ### Connection (`IbEx.Client.Connection`)
@@ -54,6 +55,39 @@ ETS table (`set`, `public`) mapping request IDs to subscriber PIDs. Three subscr
 1. **By request_id** (most common) - auto-allocated integer, used by most market data/order messages
 2. **By module atom** - for singleton responses (e.g., `InitConnection`)
 3. **By custom ID** - for special cases
+
+Two listener modes accept any number of subscribers:
+
+- `Client.subscribe_system/1` - connectivity and data farm notices without a request or order ID
+- `Client.subscribe_orders/1` - all order activity: open orders, statuses, live executions, commissions,
+  order errors and connection changes, for every order TWS reports and also after an order finished
+
+### Request IDs and Order IDs
+
+TWS reports errors with one `id` field that is either a request ID or an order ID. The client keeps the two in
+fixed, disjoint ranges so that an ID never means both:
+
+| IDs | Range | Source |
+|-----|-------|--------|
+| Order | below 2,000,000,000 | `max(NextValidId, last used order ID + 1)` |
+| Request | 2,000,000,000 to 2,147,483,647 | ETS counter, moved into the range when the API session starts |
+
+The split does not depend on the current `NextValidId`, so a new one or a reconnect cannot create an overlap.
+If TWS hands out order IDs at or above the limit, new orders fail with `{:error, :order_id_out_of_range}`;
+the sequence can be reset in the TWS API settings.
+
+### OrderManager (`IbEx.OrderManager`)
+
+GenServer on top of `Client.subscribe_orders/1` that places, modifies, cancels, tracks and recovers orders.
+
+- **Identity**: messages are matched to an order by `perm_id`, else by client ID and session order ID. Orders not
+  placed by the manager are adopted under their `order_ref`, or `"perm:<perm_id>"`.
+- **Outcome of a placement**: `:ok` (acknowledged), `{:error, reason}` (not sent or refused) or
+  `{:unknown, reason}` (sent, but the connection or the time ran out). Nothing is ever sent again automatically.
+- **Errors**: `IbEx.Client.Constants.OrderErrors` lists the codes that refuse an order. All others are passed on as
+  `:order_error` events with `rejected: false`.
+- **Recovery**: `recover/2` or `auto_recover: true` requests open orders, executions and completed orders, then
+  broadcasts `{:orders_recovered, summary}` on `"ib_ex:orders"`.
 
 ### Protocols
 
