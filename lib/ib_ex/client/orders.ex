@@ -118,17 +118,25 @@ defmodule IbEx.Client.Orders do
   The caller receives `{:ib_ex, subscription_ref, msg}` messages with OpenOrder,
   OrderStatus, OrderBound, CommissionAndFeesReport, and DeltaNeutralContract protos.
 
-  Returns `{:ok, subscription_ref}` on success, or `{:error, reason}` on failure.
+  Returns `{:ok, subscription_ref}` on success, or `{:error, reason}` on failure. Success means
+  the order was sent; a refusal arrives as `{:ib_ex, subscription_ref, {:error, error}}`.
 
   ## Options
 
-  * Currently unused, reserved for future options.
+  * `:order_id` - Send the order under this ID. Pass an ID from `IbEx.Client.reserve_order_id/1` to know
+    the ID before the order is sent, or the ID of an existing order to modify that order.
+  * `:cancel_on_exit` - Whether the order is cancelled when the calling process dies (default: `true`)
 
   ## Examples
 
       contract = %IbEx.Client.Types.Contract{symbol: "AAPL", security_type: "STK", currency: "USD"}
       order = %IbEx.Client.Types.Order{action: "BUY", total_quantity: 100, order_type: "LMT", limit_price: 150.0}
       {:ok, ref} = Orders.place(client, contract, order)
+
+      # Modify an order by sending it again under the same ID
+      {:ok, order_id} = IbEx.Client.reserve_order_id(client)
+      {:ok, ref} = Orders.place(client, contract, order, order_id: order_id)
+      {:ok, ^ref} = Orders.place(client, contract, %{order | limit_price: 151.0}, order_id: order_id)
 
   """
   @spec place(pid(), struct(), struct(), keyword()) :: {:ok, reference()} | {:error, any()}

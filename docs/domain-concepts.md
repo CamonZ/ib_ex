@@ -24,6 +24,20 @@ Trade order with extensive parameters. One of the largest structs in the codebas
 - **Time in force**: DAY, GTC, IOC, GTD, OPG, FOK, DTC
 - **Sub-types**: Numerous parameter structs in `types/order/` (algo params, scale params, hedge params, etc.)
 
+**Identifiers**
+
+| Identifier | Scope |
+|------------|-------|
+| Order ID | One API client ID. Needed to modify or cancel. |
+| `perm_id` | Permanent and unique. Assigned when TWS acknowledges the order. |
+| `order_ref` | Free text set by the caller. Returned with the order and its executions, not necessarily unique. |
+
+**Statuses**: `ApiPending`, `PendingSubmit`, `PendingCancel`, `PreSubmitted`, `Submitted`, `Filled`, `Cancelled`,
+`ApiCancelled`, `Inactive`. An inactive order can become active again.
+
+**Execution corrections**: a corrected execution repeats the execution ID with a higher number after the final
+period and replaces the earlier one.
+
 ### Tick Types (`IbEx.Client.Constants.TickTypes`)
 
 100+ real-time data point types: `:bid`, `:ask`, `:last`, `:volume`, `:high`, `:low`, `:close`, etc.
